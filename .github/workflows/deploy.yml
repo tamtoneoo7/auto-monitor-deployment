@@ -1,0 +1,136 @@
+name: Deploy (controlled)
+
+# Manual deployment of an image that was already built, scanned and published by the
+# application pipeline (auto-monitor). Nothing is rebuilt here.
+#
+# Controls:
+#  - Only a human can start it (workflow_dispatch). No automatic trigger.
+#  - The image is referenced by DIGEST (sha256:...), never by a tag such as "latest".
+#  - The "verify" job checks that the image exists, comes from the application repository,
+#    and was built from a commit that is on the main branch of that repository.
+#  - The "deploy" job uses the protected environment "production": it waits for the required
+#    reviewer, and only the main branch is allowed to deploy (environment rules).
+#  - No secrets are used. No third-party actions are used (only commands on the runner).
+#  - The deploy step is a placeholder: there is no real server in this lab.
+
+on:
+  workflow_dispatch:
+    inputs:
+      service:
+        description: "Service to deploy"
+        type: choice
+        required: true
+        options:
+          - agent
+          - backend
+          - frontend
+          - ws-gateway
+      digest:
+        description: "Image digest from the publish summary of the application pipeline (sha256:...)"
+        type: string
+        required: true
+
+# Least privilege: read-only token for every job.
+permissions:
+  contents: read
+
+# Only one deployment at a time; a running deployment is never cancelled.
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+env:
+  OWNER: tamtoneoo7
+  APP_REPO: tamtoneoo7/auto-monitor
+
+jobs:
+  # ---------------------------------------------------------------- Check the artifact
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SERVICE: ${{ inputs.service }}
+      DIGEST: ${{ inputs.digest }}
+      GH_TOKEN: ${{ github.token }}
+    outputs:
+      revision: ${{ steps.labels.outputs.revision }}
+    steps:
+      - name: The digest has the correct format
+        run: |
+          if ! echo "$DIGEST" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
+            echo "::error::Invalid digest. Expected sha256: followed by 64 hexadecimal characters."
+            exit 1
+          fi
+
+      - name: Pull the image by digest (never by tag)
+        run: |
+          IMAGE="ghcr.io/${OWNER}/monitor-${SERVICE}@${DIGEST}"
+          echo "Image: $IMAGE"
+          docker pull "$IMAGE" || { echo "::error::This digest does not exist in the registry for monitor-${SERVICE}."; exit 1; }
+
+      - name: The image comes from the application repository
+        id: labels
+        run: |
+          IMAGE="ghcr.io/${OWNER}/monitor-${SERVICE}@${DIGEST}"
+          SRC="$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.source"}}' "$IMAGE")"
+          REV="$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$IMAGE")"
+          echo "source label:   $SRC"
+          echo "revision label: $REV"
+          if [ "$SRC" != "https://github.com/${APP_REPO}" ]; then
+            echo "::error::The image was not built from ${APP_REPO}."
+            exit 1
+          fi
+          if ! echo "$REV" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::The image has no valid revision label."
+            exit 1
+          fi
+          echo "revision=$REV" >> "$GITHUB_OUTPUT"
+
+      - name: The source commit is on the main branch of the application repository
+        env:
+          REV: ${{ steps.labels.outputs.revision }}
+        run: |
+          STATUS="$(curl -fsS \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${APP_REPO}/compare/main...${REV}" | jq -r .status)"
+          echo "comparison with main: $STATUS"
+          case "$STATUS" in
+            identical|behind) echo "Commit ${REV} is part of main." ;;
+            *) echo "::error::Commit ${REV} is not on main. Deployment refused."; exit 1 ;;
+          esac
+
+  # ---------------------------------------------------------------- Deploy (needs approval)
+  deploy:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: production
+    permissions:
+      contents: read
+    env:
+      SERVICE: ${{ inputs.service }}
+      DIGEST: ${{ inputs.digest }}
+      REVISION: ${{ needs.verify.outputs.revision }}
+    steps:
+      - name: Deployment record (placeholder deploy)
+        run: |
+          IMAGE="ghcr.io/${OWNER}/monitor-${SERVICE}@${DIGEST}"
+          echo "PLACEHOLDER DEPLOY: in a real environment the command would start ${IMAGE} on the target host."
+          {
+            echo "## Deployment record"
+            echo ""
+            echo "| Field | Value |"
+            echo "|---|---|"
+            echo "| Service | ${SERVICE} |"
+            echo "| Image | \`${IMAGE}\` |"
+            echo "| Source commit (application repo) | \`${REVISION}\` |"
+            echo "| Started by | ${GITHUB_ACTOR} |"
+            echo "| Branch of this workflow | ${GITHUB_REF_NAME} |"
+            echo "| Workflow commit | \`${GITHUB_SHA}\` |"
+            echo "| Run | ${GITHUB_RUN_ID} (attempt ${GITHUB_RUN_ATTEMPT}) |"
+            echo "| Time (UTC) | $(date -u +%Y-%m-%dT%H:%M:%SZ) |"
+            echo ""
+            echo "The approver and the approval time are recorded by GitHub in this run (Review deployments) and in the Deployments history of the production environment."
+          } >> "$GITHUB_STEP_SUMMARY"
