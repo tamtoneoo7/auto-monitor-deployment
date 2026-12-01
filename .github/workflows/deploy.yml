@@ -11,7 +11,8 @@ name: Deploy (controlled)
 #  - The "deploy" job uses the protected environment "production": it waits for the required
 #    reviewer, and only the main branch is allowed to deploy (environment rules).
 #  - No secrets are used. No third-party actions are used (only commands on the runner).
-#  - The deploy step is a placeholder: there is no real server in this lab.
+#  - The deploy and health check steps are placeholders: there is no real server in this lab.
+#  - "simulate_failure" exists only to test lab scenario SEC-10 (a failed deployment).
 
 on:
   workflow_dispatch:
@@ -29,6 +30,11 @@ on:
         description: "Image digest from the publish summary of the application pipeline (sha256:...)"
         type: string
         required: true
+      simulate_failure:
+        description: "Lab test only (SEC-10): make the health check fail"
+        type: boolean
+        required: false
+        default: false
 
 # Least privilege: read-only token for every job.
 permissions:
@@ -113,16 +119,33 @@ jobs:
       SERVICE: ${{ inputs.service }}
       DIGEST: ${{ inputs.digest }}
       REVISION: ${{ needs.verify.outputs.revision }}
+      SIMULATE: ${{ inputs.simulate_failure }}
     steps:
-      - name: Deployment record (placeholder deploy)
+      - name: Deploy the image (placeholder)
         run: |
           IMAGE="ghcr.io/${OWNER}/monitor-${SERVICE}@${DIGEST}"
           echo "PLACEHOLDER DEPLOY: in a real environment the command would start ${IMAGE} on the target host."
+
+      - name: Health check after deployment (placeholder)
+        run: |
+          if [ "$SIMULATE" = "true" ]; then
+            echo "::error::SIMULATED FAILURE: the service did not become healthy after deployment."
+            exit 1
+          fi
+          echo "Health check passed."
+
+      - name: Deployment record
+        if: always()
+        env:
+          STATUS: ${{ job.status }}
+        run: |
+          IMAGE="ghcr.io/${OWNER}/monitor-${SERVICE}@${DIGEST}"
           {
             echo "## Deployment record"
             echo ""
             echo "| Field | Value |"
             echo "|---|---|"
+            echo "| Result | **${STATUS}** |"
             echo "| Service | ${SERVICE} |"
             echo "| Image | \`${IMAGE}\` |"
             echo "| Source commit (application repo) | \`${REVISION}\` |"
@@ -133,4 +156,31 @@ jobs:
             echo "| Time (UTC) | $(date -u +%Y-%m-%dT%H:%M:%SZ) |"
             echo ""
             echo "The approver and the approval time are recorded by GitHub in this run (Review deployments) and in the Deployments history of the production environment."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------- Report a failed deployment
+  report-failure:
+    needs: deploy
+    if: failure()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      SERVICE: ${{ inputs.service }}
+      DIGEST: ${{ inputs.digest }}
+    steps:
+      - name: Report the failure and print the recovery procedure
+        run: |
+          echo "::error::DEPLOYMENT FAILED for ${SERVICE} (${DIGEST}). Follow the recovery procedure in the run summary."
+          {
+            echo "## DEPLOYMENT FAILED"
+            echo ""
+            echo "Service: **${SERVICE}**  "
+            echo "Image that failed: \`${DIGEST}\`"
+            echo ""
+            echo "### Recovery procedure (rollback by digest)"
+            echo "1. Do not retry the same deployment blindly."
+            echo "2. Find the last successful deployment of **${SERVICE}**: Environments > production > deployment history, or an earlier run of this workflow whose Deployment record says success."
+            echo "3. Run this workflow again with the digest of that previous successful deployment. It goes through the same verification and the same approval."
+            echo "4. Check the health of the service after the rollback."
+            echo "5. Record the incident: run number, cause, who approved the rollback, and when the service was restored."
           } >> "$GITHUB_STEP_SUMMARY"
